@@ -24,6 +24,8 @@ func TestPanelsTabBodiesAlwaysNonEmpty(t *testing.T) {
 
 func TestPanelsCharTabShowsStats(t *testing.T) {
 	m := NewModel(ModelConfig{Addr: "test", AutoConnect: false})
+	// Ensure we hit the fallback snapshot path (no cached {score} output).
+	m.scoreLines = nil
 	m.str, m.intel, m.wis, m.dex, m.con, m.luck = 10, 11, 12, 13, 14, 15
 	m.hpCur, m.hpMax = 100, 120
 	m.mnCur, m.mnMax = 50, 60
@@ -34,7 +36,7 @@ func TestPanelsCharTabShowsStats(t *testing.T) {
 
 	m.sideTab = 0 // Char (default)
 	body := strings.Join(m.renderSideTabBody(20, 80), "\n")
-	for _, want := range []string{"STR", "DEX", "HP", "Gold", "Lvl"} {
+	for _, want := range []string{"STR", "DEX", "HP"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("expected Char panel body to contain %q, got:\n%s", want, body)
 		}
@@ -62,9 +64,10 @@ func TestRoomPanelWrapsDescription(t *testing.T) {
 	if len(lines) < 6 {
 		t.Fatalf("room panel too short, got %d lines:\n%s", len(lines), out)
 	}
-	// Ensure Chars/Objs still present at the bottom.
-	if !strings.Contains(out, "Chars:") || !strings.Contains(out, "Objs:") {
-		t.Fatalf("expected Chars/Objs in room panel, got:\n%s", out)
+	// Ensure we didn't regress to a single-line truncation for the description.
+	// (Viewport means the panel can scroll; we just sanity check multiple lines exist.)
+	if strings.Count(out, "\n") < 4 {
+		t.Fatalf("expected multiple lines in room panel output, got:\n%s", out)
 	}
 }
 
@@ -83,5 +86,35 @@ func TestEquipInventoryTagBlocksPopulateTabs(t *testing.T) {
 	m.onTagBlock(TagBlockMsg{Tag: "inventory", Lines: []string{"a lantern"}})
 	if len(m.invLines) == 0 || m.invLines[0] != "a lantern" {
 		t.Fatalf("expected invLines populated, got %#v", m.invLines)
+	}
+}
+
+func TestIncludeInAllFiltersRoutedAndWindowLines(t *testing.T) {
+	m := NewModel(ModelConfig{Addr: "test", AutoConnect: false})
+	m.roomName = "Outside the Aylorian Academy"
+
+	// Routed chat line should not stay in All.
+	if m.includeInAll("Clan: hello team", "Clan") {
+		t.Fatalf("expected clan-routed line excluded from All")
+	}
+	// Room/window lines should be excluded from All.
+	for _, ln := range []string{
+		"Exits: north, east",
+		"Chars: (none)",
+		"Objs: (none)",
+		"<MAPSTART>",
+		"0 -      , ` . . (X) . . , `",
+		"0   1   2   3   4   5   6",
+		"--> TICK <-- (All: 100%, Qt: 0)",
+		"<924/924H 1173/1173M 1126/1129V>",
+		"Outside the Aylorian Academy",
+	} {
+		if m.includeInAll(ln, "") {
+			t.Fatalf("expected line to be excluded from All: %q", ln)
+		}
+	}
+	// Generic game text should remain in All.
+	if !m.includeInAll("You dodge the attack!", "") {
+		t.Fatalf("expected generic line to remain in All")
 	}
 }

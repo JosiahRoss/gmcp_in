@@ -14,6 +14,7 @@ func GMCPHandshakePayloads(clientName, version string) [][]byte {
 	pkgs := []string{
 		"core 1",
 		"char 1",
+		"char.base 1",
 		"char.vitals 1",
 		"char.worth 1",
 		"char.stats 1",
@@ -22,7 +23,9 @@ func GMCPHandshakePayloads(clientName, version string) [][]byte {
 		"room 1",
 		"room.info 1",
 		"comm 1",
+		"comm.channel 1",
 		"comm.quest 1",
+		"comm.tick 1",
 		"group 1",
 	}
 
@@ -31,8 +34,11 @@ func GMCPHandshakePayloads(clientName, version string) [][]byte {
 		"vitals",
 		"worth",
 		"room",
+		"area",
+		"sectors",
 		"group",
 		"comm.quest",
+		"comm.tick",
 		"quest",
 	}
 

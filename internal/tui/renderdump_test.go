@@ -19,6 +19,14 @@ func TestRenderDumpMain(t *testing.T) {
 	if !strings.Contains(v, "CHATS") {
 		t.Fatalf("expected CHATS in view, got:\n%s", v)
 	}
+	if strings.Contains(v, "CHARACTER") {
+		t.Fatalf("did not expect a standalone CHARACTER pane; use PANELS->Char tab instead. View:\n%s", v)
+	}
+	// Status header line is on the bottom now.
+	lines0 := strings.Split(v, "\n")
+	if len(lines0) == 0 || !strings.Contains(lines0[len(lines0)-1], "Aardwolf") {
+		t.Fatalf("expected bottom status line to contain 'Aardwolf', got:\n%s", v)
+	}
 	maxW := 0
 	var worst string
 	for _, ln := range strings.Split(v, "\n") {

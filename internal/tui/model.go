@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -46,7 +47,12 @@ type Model struct {
 	lastLine   string
 	lastLineAt time.Time
 
-	vp      viewport.Model
+	// Viewports
+	vp      viewport.Model // main chat scrollback
+	vpRoom  viewport.Model // room panel scrollback
+	vpNotes viewport.Model // notes panel scrollback
+	vpSide  viewport.Model // PANELS tab body scrollback
+
 	in      textinput.Model
 	lines   []string
 	content string
@@ -64,6 +70,7 @@ type Model struct {
 	sideTab  int
 	eqLines  []string
 	invLines []string
+	scoreLines []string
 
 	hist      []string
 	histIndex int
@@ -76,15 +83,31 @@ type Model struct {
 	// Cached layout measurements for mouse-wheel gating.
 	mainW      int
 	rightW     int
+	miniW      int
 	gutterW    int
 	mainOuterW int
 	bodyH      int
 	roomBoxH   int
 	logBoxH    int
 	footerH    int
+	rightFooterH int
 	logX0      int // scrollable log area start x
 	logY0      int // scrollable log area start y
 	logY1      int // bottom y (exclusive) of scrollable log area
+
+	roomX0 int
+	roomY0 int
+	roomY1 int
+
+	mapX0   int
+	mapY0   int
+	mapY1   int
+	notesX0 int
+	notesY0 int
+	notesY1 int
+	sideX0  int
+	sideY0  int
+	sideY1  int
 
 	// Net
 	connMu sync.Mutex
@@ -96,6 +119,11 @@ type Model struct {
 	roomZone    string
 	roomDesc    string
 	roomDetails string
+	roomExits   string
+
+	notes string
+	// Latest raw map block lines (<MAPSTART> ... <MAPEND>), ANSI preserved.
+	mapLines []string
 
 	level  int
 	tnl    int
@@ -132,8 +160,7 @@ type Model struct {
 	inGame bool
 
 	lastStatsTag string
-	lastMap      []string
-	mapBuf       []string
+	// (map rendering intentionally removed; keep no map state here)
 
 	conLogMu sync.Mutex
 }
@@ -162,6 +189,7 @@ type styles struct {
 
 	// Footer
 	inputBox lipgloss.Style
+	miniBox  lipgloss.Style
 	prompt   lipgloss.Style
 	input    lipgloss.Style
 	errLine  lipgloss.Style
@@ -169,6 +197,7 @@ type styles struct {
 
 	// Indicators
 	barBack   lipgloss.Style
+	barHP     lipgloss.Style
 	barHPGood lipgloss.Style
 	barHPWarn lipgloss.Style
 	barHPBad  lipgloss.Style
@@ -176,9 +205,20 @@ type styles struct {
 	barMoves  lipgloss.Style
 }
 
+var reEquipSlot = regexp.MustCompile(`(?i)^\[\s*([^\]]+?)\s*\]\s*:\s*`)
+var reMapRow = regexp.MustCompile(`^\s*[0-9]+\s*-\s+`)
+var reMapTopAxis = regexp.MustCompile(`^\s*[0-9](?:\s+[0-9]){3,}\s*$`)
+var reTickVitals = regexp.MustCompile(`^<?\d+/\d+[hm]\s+\d+/\d+[hm]\s+\d+/\d+v\b`)
+
 func NewModel(cfg ModelConfig) *Model {
 	vp := viewport.New(0, 0)
 	vp.MouseWheelEnabled = true
+	vpRoom := viewport.New(0, 0)
+	vpRoom.MouseWheelEnabled = true
+	vpNotes := viewport.New(0, 0)
+	vpNotes.MouseWheelEnabled = true
+	vpSide := viewport.New(0, 0)
+	vpSide.MouseWheelEnabled = true
 	in := textinput.New()
 	// We'll render our own prompt so we can style and center the whole input line.
 	in.Prompt = ""
@@ -189,6 +229,9 @@ func NewModel(cfg ModelConfig) *Model {
 		cfg:     cfg,
 		addr:    cfg.Addr,
 		vp:      vp,
+		vpRoom:  vpRoom,
+		vpNotes: vpNotes,
+		vpSide:  vpSide,
 		in:      in,
 		lines:   make([]string, 0, 4096),
 		content: "",
@@ -196,9 +239,12 @@ func NewModel(cfg ModelConfig) *Model {
 		// histIndex is always maintained as len(hist) when not browsing history.
 		histIndex: 0,
 		writeC:    make(chan []byte, 128),
+		mapLines:  make([]string, 0, 64),
 	}
 
-	m.chatTabs = []string{"All", "Say", "Tell", "Gossip", "Clan", "Auction", "Info", "Battle"}
+	// Chat tabs (matches requested header):
+	// [All][Tells/Whispers/][Clan][Newbie][Battle][Other]
+	m.chatTabs = []string{"All", "Raw", "Tells/Whispers/", "Clan", "Newbie", "Battle", "Other"}
 	m.chatTab = 0
 	m.chanLines = make(map[string][]string, len(m.chatTabs))
 	m.chanContent = make(map[string]string, len(m.chatTabs))
@@ -215,7 +261,7 @@ func NewModel(cfg ModelConfig) *Model {
 	}
 
 	// Keep these short so they fit in narrow terminals.
-	m.sideTabs = []string{"Char", "EQ", "Inv", "Qst", "GMCP"}
+	m.sideTabs = []string{"Char", "EQ", "Inv", "Qst", "Notes", "GMCP"}
 	m.sideTab = 0
 
 	// If we don't receive an initial WindowSizeMsg (non-TTY or unusual env),
@@ -269,7 +315,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case LineMsg:
-		m.appendLine(msg.Line)
+		m.appendMudLine(msg.Line)
 		return m, nil
 	case GMCPMsg:
 		m.onGMCP(msg)
@@ -303,13 +349,41 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.sendNAWS()
 		return m, nil
 	case tea.MouseMsg:
-		// Only allow mouse wheel to scroll the main log viewport.
+		// Only allow mouse wheel to scroll viewports inside the app.
 		// Otherwise the terminal's native scrollback will move (in no-alt mode)
 		// and it feels like you're scrolling "the whole app".
 		if m.mouseInMain(msg) {
 			var cmd tea.Cmd
 			m.vp, cmd = m.vp.Update(msg)
 			return m, cmd
+		}
+		// ROOM panel
+		if mouseInRect(msg, 0, m.roomY0-2, m.mainOuterW, m.roomY1+1) {
+			var cmd tea.Cmd
+			m.vpRoom, cmd = m.vpRoom.Update(msg)
+			return m, cmd
+		}
+		// Right column panels
+		if m.rightW > 0 {
+			rightX0 := m.mainOuterW + m.gutterW
+			rightX1 := rightX0 + (m.rightW + 2)
+			headerH := 1
+			topH, panelsOuterH := m.rightLayout()
+			topY0 := headerH
+			topY1 := headerH + topH
+			panY0 := topY1 + panelDropRows
+			panY1 := panY0 + panelsOuterH
+
+			// MAP top row: not scrollable; ignore mouse wheel here.
+			if mouseInRect(msg, rightX0, topY0, rightX1, topY1) {
+				return m, nil
+			}
+			// PANELS
+			if mouseInRect(msg, rightX0, panY0, rightX1, panY1) {
+				var cmd tea.Cmd
+				m.vpSide, cmd = m.vpSide.Update(msg)
+				return m, cmd
+			}
 		}
 		return m, nil
 	case tea.KeyMsg:
@@ -425,10 +499,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) View() string {
-	header := m.renderHeader()
 	main := m.renderMain()
-	footer := m.renderFooter()
-	return header + "\n" + main + "\n" + footer
+	// Bottom status line (was previously the header).
+	bottom := m.renderHeader()
+
+	return main + "\n" + bottom
 }
 
 func (m *Model) initStyles() {
@@ -475,6 +550,12 @@ func (m *Model) initStyles() {
 		// Keep the input to a single terminal line: draw only left/right borders.
 		Border(lipgloss.RoundedBorder(), false, true, false, true).
 		BorderForeground(borderSoft)
+	m.styles.miniBox = lipgloss.NewStyle().
+		Foreground(fg).
+		Padding(0, 1).
+		// Single-line "mini panel" to the right of input.
+		Border(lipgloss.RoundedBorder(), false, true, false, true).
+		BorderForeground(borderSoft)
 	m.styles.prompt = lipgloss.NewStyle().Foreground(accent2).Bold(true)
 	m.styles.input = lipgloss.NewStyle().Foreground(fg)
 	m.styles.errLine = lipgloss.NewStyle().Foreground(bad)
@@ -482,11 +563,15 @@ func (m *Model) initStyles() {
 
 	// Truecolor, Unicode-friendly meters.
 	m.styles.barBack = lipgloss.NewStyle().Foreground(lipgloss.Color("#2b3a4c"))
+	// Fixed meter colors (user preference).
+	m.styles.barHP = lipgloss.NewStyle().Foreground(lipgloss.Color("#ef4444"))   // red
+	m.styles.barMana = lipgloss.NewStyle().Foreground(lipgloss.Color("#3b82f6")) // blue
+	m.styles.barMoves = lipgloss.NewStyle().Foreground(lipgloss.Color("#22c55e")) // green
+
+	// Legacy fields kept for now (some codepaths still call meter()).
 	m.styles.barHPGood = lipgloss.NewStyle().Foreground(good)                      // green
 	m.styles.barHPWarn = lipgloss.NewStyle().Foreground(lipgloss.Color("#fbbf24")) // amber
 	m.styles.barHPBad = lipgloss.NewStyle().Foreground(bad)                        // rose
-	m.styles.barMana = lipgloss.NewStyle().Foreground(lipgloss.Color("#60a5fa"))   // blue
-	m.styles.barMoves = lipgloss.NewStyle().Foreground(lipgloss.Color("#22d3ee"))  // cyan
 }
 
 func (m *Model) applyInputStyles() {
@@ -497,20 +582,26 @@ func (m *Model) applyInputStyles() {
 
 func (m *Model) layout() {
 	// Layout:
-	// - header: 1 line
-	// - body: fills remaining above footer
-	// - footer: 4 lines (3 lines vitals/stats + 1 line input)
-	const headerH = 1
-	m.footerH = 4
-	bodyH := m.height - headerH - m.footerH
+	// - bottom status line: 1 line
+	// - body: fills remaining (input is in ROOM header)
+	// - footer: only used on narrow terminals (classic mode)
+	const bottomH = 1
+
+	// No global footer now; vitals are rendered compactly in the bottom status line.
+	m.footerH = 0
+	// No right footer: keep the area under PANELS free (user preference).
+	m.rightFooterH = 0
+	bodyH := m.height - bottomH
 	if bodyH < 10 {
 		bodyH = 10
 	}
 
-	// Main window: keep to roughly splash-screen width (80) plus chrome.
+	// Main window: keep to roughly splash-screen width (80) plus chrome when possible,
+	// but on wide terminals push the center divider to the right to give the left
+	// column (CHATS/ROOM) more room.
 	// Lipgloss Style.Width does NOT include borders, so budget 2 cols per boxed
 	// column for left+right borders (4 total), plus an optional gutter.
-	mainW := 82 // this is style width (content+padding), not counting border
+	mainW := 82 // style width (content+padding), not counting border columns
 	// Leave a 1-col gutter to avoid terminal autowrap artifacts when rendering
 	// exactly to the last column.
 	gutter := 1
@@ -522,21 +613,53 @@ func (m *Model) layout() {
 		availW = m.width - 4
 		gutter = 0
 	}
-	if availW < mainW+30 {
-		mainW = max(60, availW-30)
+	// Right column: only show it when we have enough width. When it is shown,
+	// keep the left column at a fixed, readable width.
+	//
+	// User request: left window width should match:
+	//   [  -----------------------------------------------------------------------------  ]
+	// which is 83 columns including the brackets.
+	const targetLeftOuterW = 83
+	const targetLeftStyleW = targetLeftOuterW - 2 // style width excludes border columns
+	const minRightW = 44
+	rightW := 0
+	if availW >= targetLeftStyleW+minRightW {
+		mainW = targetLeftStyleW
+		rightW = availW - mainW
+	} else {
+		// If we can't fit the right side, collapse it entirely.
+		rightW = 0
+		mainW = max(40, availW)
 	}
-	rightW := availW - mainW
-	if rightW < 24 {
-		rightW = 24
-		mainW = max(40, availW-rightW)
+	if rightW > 0 {
+		// Wide terminal mode: no footer.
+		m.footerH = 0
+		m.rightFooterH = 0
+		bodyH = m.height - bottomH
+	} else {
+		// Narrow terminal mode: no footer.
+		m.footerH = 0
+		m.rightFooterH = 0
+		bodyH = m.height - bottomH
+	}
+	if bodyH < 10 {
+		bodyH = 10
 	}
 
-	// Split body into chat (top-left) and room (above input). Prefer giving ROOM
-	// enough height to show the complete description when possible.
+	// Split body into chat (top-left) and room (above input).
+	// Target proportions roughly match the UI mock:
+	// - CHATS: ~55% of body height
+	// - ROOM: remaining, but grow if description needs it (within limits)
 	const sep = 1 // JoinVertical adds one separator newline between chat and room
 	minChatOuter := 8
 	if bodyH < 16 {
 		minChatOuter = 6
+	}
+
+	// Start from a proportional split.
+	targetChatOuter := int(float64(bodyH) * 0.55)
+	if targetChatOuter < minChatOuter {
+		targetChatOuter = minChatOuter
 	}
 
 	maxRoomOuter := bodyH - minChatOuter - sep
@@ -547,29 +670,49 @@ func (m *Model) layout() {
 	// Estimate how many lines the ROOM panel needs to show the full description.
 	// Use the same width as renderRoomPanel().
 	roomW := max(0, mainW-2)
-	requiredDescLines := wrapLinesCount(m.roomDesc, roomW)
+	requiredDescLines := wrapLinesCount(m.roomDescFull(), roomW)
 	requiredRoomInner := 3 + requiredDescLines + 2 // title+divider+name + desc + chars+objs
 	if strings.TrimSpace(m.roomDetails) != "" {
 		requiredRoomInner++ // details line
 	}
 	requiredRoomOuter := requiredRoomInner + 2 // add border rows
-	roomBoxH := min(requiredRoomOuter, maxRoomOuter)
+
+	// Clamp the room so it doesn't eat the entire screen; keep chat usable.
+	roomSoftMax := bodyH - max(minChatOuter, targetChatOuter) - sep
+	if roomSoftMax < 6 {
+		roomSoftMax = 6
+	}
+	roomBoxH := min(requiredRoomOuter, min(maxRoomOuter, roomSoftMax))
 	if roomBoxH < 6 {
 		roomBoxH = 6
 	}
+
+	// If there is plenty of space, keep the split close to the mock proportions.
+	// Otherwise, let the room take what it needs and give the rest to chat.
 	logBoxH := bodyH - roomBoxH - sep
+	if logBoxH > targetChatOuter {
+		// Grow ROOM back up (toward the remaining height), but keep a floor.
+		extra := logBoxH - targetChatOuter
+		canGive := min(extra, max(0, maxRoomOuter-roomBoxH))
+		roomBoxH += canGive
+		logBoxH = bodyH - roomBoxH - sep
+	}
 	if logBoxH < minChatOuter {
 		logBoxH = minChatOuter
 		roomBoxH = max(6, bodyH-logBoxH-sep)
 	}
 
-	// Log panel contains: tabs/title (1) + divider (1) + viewport (rest).
-	// Inner content width is style width minus horizontal padding (2).
-	m.vp.Width = max(20, mainW-2)
-	m.vp.Height = max(3, logBoxH-4)
+	// Log panel contains: tabs/title (1) + divider (1) + main area + exits (1).
+	// We intentionally do NOT render a minimap gutter inside CHATS (per mock).
+	miniW := 0
+	// Chat panel has: title (1) + divider (1) + main area + exits line (1).
+	mainAreaH := max(3, (logBoxH-2)-3)
+	m.vp.Height = mainAreaH
+	m.vp.Width = max(20, (mainW-2)-miniW-1)
 
 	m.mainW = mainW
 	m.rightW = rightW
+	m.miniW = miniW
 	m.bodyH = bodyH
 	m.roomBoxH = roomBoxH
 	m.logBoxH = logBoxH
@@ -578,8 +721,13 @@ func (m *Model) layout() {
 
 	// Mouse gating: only allow wheel scrolling inside the main log area.
 	m.logX0 = 0
-	m.logY0 = headerH
-	m.logY1 = headerH + logBoxH
+	m.logY0 = 0
+	m.logY1 = logBoxH
+
+	// Room scroll region (interior, excluding borders and title+divider).
+	m.roomX0 = 1
+	m.roomY0 = logBoxH + 1 + 2 // border + title+divider
+	m.roomY1 = logBoxH + roomBoxH - 1 // exclude bottom border
 
 	// Keep the text input at a predictable size.
 	// User constraint: max command approx "take something from somthing" + 5 spaces.
@@ -602,6 +750,63 @@ func (m *Model) mouseInMain(msg tea.MouseMsg) bool {
 	default:
 		return false
 	}
+}
+
+func mouseInRect(msg tea.MouseMsg, x0, y0, x1, y1 int) bool {
+	if msg.X < x0 || msg.X >= x1 {
+		return false
+	}
+	if msg.Y < y0 || msg.Y >= y1 {
+		return false
+	}
+	switch msg.Type {
+	case tea.MouseWheelUp, tea.MouseWheelDown, tea.MouseWheelLeft, tea.MouseWheelRight:
+		return true
+	default:
+		return false
+	}
+}
+
+// Fixed-size empty "map" placeholder window above PANELS (no borders).
+// These constants must be used consistently by both rightLayout() and
+// renderRightColumn(); otherwise the layout will clamp the window size.
+const (
+	mapPlaceholderW = 30
+	mapPlaceholderH = 21
+	panelDropRows   = 0
+)
+
+func (m *Model) rightLayout() (topH int, panelsOuterH int) {
+	// Outer width/height budgeting for the right column.
+	// The right column is comprised of:
+	// - top row: fixed-size window (no content)
+	// - panels: PANELS (boxed)
+	// - bottom bar: vitals + input + stats (unboxed)
+	// JoinVertical newlines don't add blank rows; only explicit spacer rows do.
+	const sep = panelDropRows
+
+	// Account for the separator newline between PANELS and the bottom bar.
+	rightBodyH := m.bodyH
+	if m.rightW > 0 {
+		// - rightFooterH lines at the bottom (currently 0)
+		// - 1 separator newline between MAP and PANELS
+		rightBodyH = max(0, m.bodyH-m.rightFooterH)
+	}
+
+	// Fixed-size placeholder above PANELS. If the terminal is too short,
+	// clamp the placeholder and keep PANELS at a minimum workable height.
+	wantTop := mapPlaceholderH
+
+	minPanelsOuter := 6
+	// Allow the fixed top window to shrink substantially; it's an empty placeholder.
+	maxTop := max(1, rightBodyH-minPanelsOuter-sep)
+	topH = min(max(wantTop, 1), maxTop)
+	if topH < 1 {
+		topH = 1
+	}
+	panelsOuterH = max(6, rightBodyH-topH-sep)
+
+	return
 }
 
 func (m *Model) hydrateFromStore() {
@@ -677,11 +882,6 @@ func (m *Model) hydrateFromStore() {
 	m.bank = atoiState(m.cfg.Store, "char", "bank", m.bank)
 	m.qp = atoiState(m.cfg.Store, "char", "qp", m.qp)
 
-	// Hydrate last map.
-	if v, ok, _ := m.cfg.Store.GetState("map", "last"); ok && strings.TrimSpace(v) != "" {
-		m.lastMap = strings.Split(v, "\n")
-	}
-
 	m.appendLocal("[rehydrate] loaded last-known state from DB")
 }
 
@@ -728,11 +928,42 @@ func (m *Model) renderHeader() string {
 	rightText := fmt.Sprintf("%s  %s  %s  %s", conn, g, m.addr, where)
 	right := m.styles.hBar.Render(m.styles.hRight.Render(rightText))
 
-	space := m.width - lipgloss.Width(left) - lipgloss.Width(right)
-	if space < 1 {
-		space = 1
+	w := m.width
+	if w <= 0 {
+		w = 80
 	}
-	return left + strings.Repeat(" ", space) + right
+
+	wLeft := lipgloss.Width(left)
+	// Truncate right if it can't fit with the left segment.
+	maxRight := max(0, w-wLeft-1)
+	right = truncByWidth(right, maxRight)
+	wRight := lipgloss.Width(right)
+
+	// Compact vitals live in the bottom status line with the title (per user request).
+	midMax := max(0, w-wLeft-wRight-2)
+	mid := ""
+	if midMax >= 10 {
+		mid = m.styles.hMuted.Render(m.renderVitalsCompact(midMax))
+	}
+	wMid := lipgloss.Width(mid)
+
+	// Assemble: left + " " + mid + padding + right
+	sep1 := 1
+	pad := w - wLeft - sep1 - wMid - wRight
+	if pad < 1 {
+		// If we can't fit mid, drop it entirely.
+		mid = ""
+		wMid = 0
+		pad = w - wLeft - sep1 - wMid - wRight
+		if pad < 1 {
+			// Still too wide; truncate right again.
+			right = truncByWidth(right, max(0, w-wLeft-1))
+			wRight = lipgloss.Width(right)
+			pad = max(1, w-wLeft-sep1-wRight)
+		}
+	}
+
+	return left + strings.Repeat(" ", sep1) + mid + strings.Repeat(" ", pad) + right
 }
 
 func (m *Model) renderMain() string {
@@ -743,6 +974,11 @@ func (m *Model) renderMain() string {
 	chat := m.styles.panelSoft.Width(m.mainW).Height(chatH).Render(m.renderChatPanel())
 	room := m.styles.panelSoft.Width(m.mainW).Height(roomH).Render(m.renderRoomPanel(roomH))
 	left := lipgloss.JoinVertical(lipgloss.Top, chat, room)
+
+	// When the terminal is narrow, we collapse the right column to avoid overflow.
+	if m.rightW <= 0 {
+		return left
+	}
 
 	// Important: renderRightColumn() already returns boxed panels. Wrapping it
 	// again causes the content width to exceed the pane width, which triggers
@@ -768,21 +1004,15 @@ func (m *Model) renderChatTabsFit(maxW int) string {
 		} else {
 			seg = m.styles.tab.Render(t)
 		}
-		segW := lipgloss.Width(seg)
-		sepW := 0
-		if len(out) > 0 {
-			sepW = 1
-		}
-		if cur+sepW+segW > maxW {
+		token := "[" + seg + "]"
+		tw := lipgloss.Width(token)
+		if cur+tw > maxW {
 			break
 		}
-		if len(out) > 0 {
-			cur += 1
-		}
-		out = append(out, seg)
-		cur += segW
+		out = append(out, token)
+		cur += tw
 	}
-	return strings.Join(out, " ")
+	return strings.Join(out, "")
 }
 
 func (m *Model) renderChatPanel() string {
@@ -791,7 +1021,10 @@ func (m *Model) renderChatPanel() string {
 	tabs := m.renderChatTabsFit(max(0, w-lipgloss.Width(prefix)))
 	title := prefix + tabs
 	divider := m.styles.panelDivider.Render(strings.Repeat("─", w))
-	return title + "\n" + divider + "\n" + m.vp.View()
+
+	main := m.vp.View()
+	exits := m.renderExitsLine(w)
+	return title + "\n" + divider + "\n" + main + "\n" + exits
 }
 
 func (m *Model) renderRoomPanel(maxLines int) string {
@@ -799,34 +1032,70 @@ func (m *Model) renderRoomPanel(maxLines int) string {
 
 	desc := m.roomDescFull()
 	details := strings.TrimSpace(m.roomDetails)
-	chars := m.roomCharsPreview()
-	objs := m.roomObjsPreview()
+	chars := strings.TrimSpace(m.roomCharsPreview())
+	objs := strings.TrimSpace(m.roomObjsPreview())
 
-	lines := []string{
-		m.styles.panelTitle.Render("ROOM"),
-		m.styles.panelDivider.Render(strings.Repeat("─", w)),
-		m.styles.val.Render(scrubEmpty(m.roomName)) + m.styles.hMuted.Render("  ") + m.styles.hMuted.Render(scrubEmpty(m.roomZone)),
+	// Input in ROOM header (single line).
+	// Keep it readable (no box) and truncate to fit.
+	input := m.styles.prompt.Render("> ") + m.in.View()
+	input = truncByWidth(input, max(0, w-6))
+	titleText := "ROOM"
+	if strings.TrimSpace(m.roomName) != "" {
+		titleText = m.roomName
 	}
+	titleLeft := m.styles.panelTitle.Render(truncByWidth(titleText, max(0, w-10)))
+	space := w - lipgloss.Width(titleLeft) - lipgloss.Width(input)
+	if space < 1 {
+		space = 1
+	}
+	title := titleLeft + strings.Repeat(" ", space) + input
+	divider := m.styles.panelDivider.Render(strings.Repeat("─", w))
 
+	// Scrollable body: wrap to width and let the viewport handle height.
+	bodyH := max(1, maxLines-2)
+	m.vpRoom.Width = w
+	m.vpRoom.Height = bodyH
+
+	roomLines := []string{}
+	if z := strings.TrimSpace(m.roomZone); z != "" && z != "-" {
+		roomLines = append(roomLines, m.styles.hMuted.Render(truncByWidth(z, w)))
+	}
 	if details != "" {
-		lines = append(lines, m.styles.hMuted.Render(truncByWidth(details, w)))
+		roomLines = append(roomLines, m.styles.hMuted.Render(truncByWidth(details, w)))
+	}
+	// Preserve MUD ANSI colors in room description lines.
+	for _, dl := range strings.Split(strings.ReplaceAll(desc, "\r", ""), "\n") {
+		if strings.TrimSpace(stripANSI(dl)) == "" {
+			roomLines = append(roomLines, "")
+			continue
+		}
+		roomLines = append(roomLines, truncANSIByWidth(dl, w))
+	}
+	// Room chars/objs: each entry on its own line, unlabeled (per user preference).
+	if chars != "" {
+		roomLines = append(roomLines, "")
+		for _, ln := range strings.Split(chars, "\n") {
+			ln = strings.TrimSpace(ln)
+			if ln == "" {
+				continue
+			}
+			roomLines = append(roomLines, truncANSIByWidth(ln, w))
+		}
+	}
+	if objs != "" {
+		roomLines = append(roomLines, "")
+		for _, ln := range strings.Split(objs, "\n") {
+			ln = strings.TrimSpace(ln)
+			if ln == "" {
+				continue
+			}
+			roomLines = append(roomLines, truncANSIByWidth(ln, w))
+		}
 	}
 
-	// Wrap description to fill available lines, leaving space for Chars/Objs.
-	// maxLines is the content height budget from the style Height().
-	// Reserve 2 lines for Chars/Objs plus an optional blank line.
-	reserved := 2
-	availDesc := max(1, maxLines-len(lines)-reserved)
-	descLines := wrapLines(desc, w, availDesc)
-	for _, dl := range descLines {
-		lines = append(lines, m.styles.hMuted.Render(dl))
-	}
-
-	lines = append(lines,
-		m.styles.secTitle.Render("Chars:")+m.styles.hMuted.Render(" ")+m.styles.hMuted.Render(truncByWidth(chars, max(0, w-7))),
-		m.styles.secTitle.Render("Objs:")+m.styles.hMuted.Render(" ")+m.styles.hMuted.Render(truncByWidth(objs, max(0, w-6))),
-	)
-	return strings.Join(lines, "\n")
+	m.vpRoom.SetContent(strings.Join(roomLines, "\n"))
+	body := m.vpRoom.View()
+	return title + "\n" + divider + "\n" + body
 }
 
 func (m *Model) roomDescFull() string {
@@ -844,45 +1113,46 @@ func (m *Model) roomDescFull() string {
 	return ""
 }
 
-func (m *Model) mapViewSized(maxW, maxLines int) string {
-	src := m.lastMap
-	if len(src) == 0 && m.cfg.Store != nil {
-		if v, ok, _ := m.cfg.Store.GetState("map", "last"); ok && strings.TrimSpace(v) != "" {
-			src = strings.Split(v, "\n")
+func (m *Model) renderExitsLine(w int) string {
+	if w <= 0 {
+		return ""
+	}
+	ex := strings.TrimSpace(m.roomExits)
+	if ex == "" && m.cfg.Store != nil {
+		if v, ok, _ := m.cfg.Store.GetState("char", "room.exits"); ok && strings.TrimSpace(v) != "" {
+			ex = strings.TrimSpace(v)
 		}
 	}
-	if len(src) == 0 {
-		return "(waiting)"
+	if ex == "" {
+		ex = "-"
 	}
-	if len(src) > maxLines {
-		src = src[:maxLines]
-	}
-
-	out := make([]string, 0, len(src))
-	for _, ln := range src {
-		out = append(out, truncANSIByWidth(ln, maxW))
-	}
-	return strings.Join(out, "\n")
+	s := fmt.Sprintf("[ Exits: %s ]", ex)
+	return truncByWidth(m.styles.hMuted.Render(s), w)
 }
 
 func (m *Model) roomCharsPreview() string {
 	if m.cfg.Store == nil {
-		return "(waiting)"
+		return ""
 	}
 	v, ok, _ := m.cfg.Store.GetState("tagblock", "roomchars")
 	if !ok || strings.TrimSpace(v) == "" {
-		return "(none)"
+		return ""
 	}
 	ls := strings.Split(v, "\n")
-	if len(ls) > 5 {
-		ls = ls[:5]
+	out := make([]string, 0, len(ls))
+	for _, s := range ls {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		out = append(out, s)
 	}
-	return strings.Join(ls, " | ")
+	return strings.Join(out, "\n")
 }
 
 func (m *Model) roomObjsPreview() string {
 	if m.cfg.Store == nil {
-		return "(waiting)"
+		return ""
 	}
 	for _, key := range []string{"roomobjs", "roomobj", "roomobjects"} {
 		v, ok, _ := m.cfg.Store.GetState("tagblock", key)
@@ -890,12 +1160,17 @@ func (m *Model) roomObjsPreview() string {
 			continue
 		}
 		ls := strings.Split(v, "\n")
-		if len(ls) > 5 {
-			ls = ls[:5]
+		out := make([]string, 0, len(ls))
+		for _, s := range ls {
+			s = strings.TrimSpace(s)
+			if s == "" {
+				continue
+			}
+			out = append(out, s)
 		}
-		return strings.Join(ls, " | ")
+		return strings.Join(out, "\n")
 	}
-	return "(none)"
+	return ""
 }
 
 func (m *Model) roomDescPreview(maxW int) string {
@@ -930,48 +1205,198 @@ func (m *Model) roomDescPreview(maxW int) string {
 }
 
 func (m *Model) renderRightColumn() string {
-	// Carve the right column into: Map (top), Character (middle), Data tabs (bottom).
-	// Keep this robust on small terminals: no hard minimums that can exceed bodyH.
-	const sep = 2 // JoinVertical adds 2 separator newlines
+	if m.rightW <= 0 {
+		return ""
+	}
+
 	bodyH := m.bodyH
-	if bodyH < 8 {
-		bodyH = 8
+	if bodyH < 10 {
+		bodyH = 10
 	}
 
-	// Give data tab a reasonable share, but allow shrinking.
-	dataH := max(4, min(10, bodyH/3))
-	if dataH > bodyH-sep-4 {
-		dataH = max(2, bodyH-sep-4)
-	}
-	rem := bodyH - dataH - sep
-	if rem < 4 {
-		rem = 4
-		dataH = max(2, bodyH-rem-sep)
-	}
-	mapH := rem / 2
-	charH := rem - mapH
-	if mapH < 2 {
-		mapH = 2
-		charH = rem - mapH
-	}
-	if charH < 2 {
-		charH = 2
-		mapH = rem - charH
-	}
+	topH, panelsOuterH := m.rightLayout()
 
-	mapPanel := m.styles.panelSoft.Width(m.rightW).Height(max(1, mapH-2)).Render(m.renderMapPanel(mapH))
-	charPanel := m.styles.panelSoft.Width(m.rightW).Height(max(1, charH-2)).Render(m.renderCharacterPanel(charH))
-	dataPanel := m.styles.panelSoft.Width(m.rightW).Height(max(1, dataH-2)).Render(m.renderDataPanel(dataH))
-	return lipgloss.JoinVertical(lipgloss.Top, mapPanel, charPanel, dataPanel)
+	// Fixed-size map window centered above PANELS.
+	rightOuterW := m.rightW + 2
+	mapOuterW := min(rightOuterW, mapPlaceholderW)
+	mapOuterH := min(topH, mapPlaceholderH)
+	mapInnerW := max(1, mapOuterW-2)
+	mapInnerH := max(1, mapOuterH-2)
+	leftPad := 0
+	rightPad := 0
+	if rightOuterW > mapOuterW {
+		leftPad = (rightOuterW - mapOuterW) / 2
+		rightPad = rightOuterW - mapOuterW - leftPad
+	}
+	lp := ""
+	rp := ""
+	if leftPad > 0 {
+		lp = strings.Repeat(" ", leftPad)
+	}
+	if rightPad > 0 {
+		rp = strings.Repeat(" ", rightPad)
+	}
+	// Render latest map block into the fixed-size top window with a border.
+	// Important: pad every line to the full right column width so we fully
+	// overwrite previous frame content (prevents "ghost margins").
+	mapRendered := make([]string, 0, mapOuterH)
+	if mapOuterW >= 2 && mapOuterH >= 2 {
+		mapRendered = append(mapRendered, "┌"+strings.Repeat("─", mapInnerW)+"┐")
+		for i := 0; i < mapInnerH; i++ {
+			line := ""
+			if i < len(m.mapLines) {
+				line = fitANSIToWidth(m.mapLines[i], mapInnerW)
+			} else {
+				line = strings.Repeat(" ", mapInnerW)
+			}
+			mapRendered = append(mapRendered, "│"+line+"│")
+		}
+		mapRendered = append(mapRendered, "└"+strings.Repeat("─", mapInnerW)+"┘")
+	} else {
+		for i := 0; i < mapOuterH; i++ {
+			line := ""
+			if i < len(m.mapLines) {
+				line = fitANSIToWidth(m.mapLines[i], mapOuterW)
+			} else {
+				line = strings.Repeat(" ", mapOuterW)
+			}
+			mapRendered = append(mapRendered, line)
+		}
+	}
+	lines := make([]string, 0, topH)
+	for i := 0; i < topH; i++ {
+		if i < len(mapRendered) {
+			lines = append(lines, lp+mapRendered[i]+rp)
+		} else {
+			lines = append(lines, strings.Repeat(" ", rightOuterW))
+		}
+	}
+	top := strings.Join(lines, "\n")
+	spacerLines := make([]string, 0, panelDropRows)
+	for i := 0; i < panelDropRows; i++ {
+		spacerLines = append(spacerLines, strings.Repeat(" ", rightOuterW))
+	}
+	spacer := strings.Join(spacerLines, "\n")
+
+	dataPanel := m.styles.panelSoft.Width(m.rightW).Height(max(1, panelsOuterH-2)).Render(m.renderDataPanel(panelsOuterH))
+	footer := strings.TrimRight(m.renderRightFooter(), "\n")
+	if strings.TrimSpace(footer) == "" {
+		if panelDropRows > 0 {
+			return lipgloss.JoinVertical(lipgloss.Top, top, spacer, dataPanel)
+		}
+		return lipgloss.JoinVertical(lipgloss.Top, top, dataPanel)
+	}
+	if panelDropRows > 0 {
+		return lipgloss.JoinVertical(lipgloss.Top, top, spacer, dataPanel, footer)
+	}
+	return lipgloss.JoinVertical(lipgloss.Top, top, dataPanel, footer)
 }
 
-func (m *Model) renderMapPanel(h int) string {
-	w := max(0, m.rightW-2)
-	// Inside height: title+divider consume 2 lines.
-	maxLines := max(3, h-4)
-	title := m.styles.panelTitle.Render("MAP")
+func fitANSIToWidth(s string, w int) string {
+	if w <= 0 {
+		return ""
+	}
+	s = truncANSIByWidth(strings.ReplaceAll(s, "\r", ""), w)
+	vis := lipgloss.Width(s)
+	if vis < w {
+		return s + strings.Repeat(" ", w-vis)
+	}
+	return s
+}
+
+func normalizeMapBlockLines(lines []string) []string {
+	out := make([]string, 0, len(lines))
+	for _, raw := range lines {
+		line := strings.ReplaceAll(raw, "\r", "")
+		t := strings.TrimSpace(stripANSI(line))
+		if t == "" {
+			out = append(out, "")
+			continue
+		}
+		lt := strings.ToLower(t)
+		// Stop before exits/extra room text; keep only map body.
+		if strings.HasPrefix(lt, "exits:") || strings.HasPrefix(lt, "[ exits:") {
+			break
+		}
+		out = append(out, line)
+	}
+	return out
+}
+
+func normalizeEquipSlotLine(s string) string {
+	plain := stripANSI(s)
+	m := reEquipSlot.FindStringSubmatch(plain)
+	if len(m) != 2 {
+		return s
+	}
+	slot := strings.TrimSpace(strings.ToLower(m[1]))
+	transformed := false
+	for _, p := range []string{"used as ", "worn on ", "worn around ", "worn as "} {
+		if strings.HasPrefix(slot, p) {
+			slot = strings.TrimSpace(strings.TrimPrefix(slot, p))
+			transformed = true
+			break
+		}
+	}
+	switch slot {
+	case "primary weapon":
+		slot = "weapon"
+		transformed = true
+	case "secondary weapon":
+		slot = "offhand"
+		transformed = true
+	case "floating nearby":
+		slot = "floating"
+		transformed = true
+	}
+	if !transformed {
+		return s
+	}
+	parts := strings.Fields(slot)
+	for i := range parts {
+		if len(parts[i]) == 0 {
+			continue
+		}
+		parts[i] = strings.ToUpper(parts[i][:1]) + parts[i][1:]
+	}
+	label := strings.Join(parts, " ")
+	rest := ""
+	if i := strings.Index(s, ":"); i >= 0 {
+		rest = strings.TrimSpace(s[i+1:])
+	}
+	if strings.TrimSpace(rest) == "" {
+		return label + ":"
+	}
+	return label + ": " + rest
+}
+
+func (m *Model) renderNotesPanel(h, styleW int) string {
+	w := max(0, styleW-2)
+	title := m.styles.panelTitle.Render("NOTES")
 	divider := m.styles.panelDivider.Render(strings.Repeat("─", w))
-	body := m.styles.hMuted.Render(m.mapViewSized(w, maxLines))
+	bodyH := max(1, h-4)
+	m.vpNotes.Width = w
+	m.vpNotes.Height = bodyH
+
+	text := strings.TrimSpace(m.notes)
+	if text == "" && m.cfg.Store != nil {
+		if v, ok, _ := m.cfg.Store.GetState("notes", "text"); ok {
+			text = strings.TrimSpace(v)
+		}
+	}
+	lines := []string{}
+	if text != "" {
+		lines = wrapLines(text, w, 1000000)
+	}
+	if len(lines) == 0 {
+		lines = []string{m.styles.hMuted.Render("(empty)")}
+	} else {
+		for i := range lines {
+			lines[i] = m.styles.hMuted.Render(truncByWidth(lines[i], w))
+		}
+	}
+	m.vpNotes.SetContent(strings.Join(lines, "\n"))
+	body := m.vpNotes.View()
 	return title + "\n" + divider + "\n" + body
 }
 
@@ -1040,8 +1465,12 @@ func (m *Model) renderDataPanel(h int) string {
 	title := prefix + tabs
 	divider := m.styles.panelDivider.Render(strings.Repeat("─", w))
 
-	bodyLines := m.renderSideTabBody(max(3, h-4), w)
-	body := strings.Join(bodyLines, "\n")
+	bodyH := max(1, h-4)
+	m.vpSide.Width = w
+	m.vpSide.Height = bodyH
+	bodyLines := m.renderSideTabBody(1000000, w) // viewport handles height; keep content complete
+	m.vpSide.SetContent(strings.Join(bodyLines, "\n"))
+	body := m.vpSide.View()
 	return title + "\n" + divider + "\n" + body
 }
 
@@ -1099,8 +1528,35 @@ func (m *Model) renderSideTabBody(maxLines, w int) []string {
 			out = append(out, truncByWidth(k, w))
 		}
 		return out
+	case "Notes":
+		text := strings.TrimSpace(m.notes)
+		if text == "" && m.cfg.Store != nil {
+			if v, ok, _ := m.cfg.Store.GetState("notes", "text"); ok {
+				text = strings.TrimSpace(v)
+			}
+		}
+		if text == "" {
+			return []string{m.styles.hMuted.Render("(empty)")}
+		}
+		lines := wrapLines(text, w, maxLines)
+		out := make([]string, 0, len(lines))
+		for _, ln := range lines {
+			out = append(out, m.styles.hMuted.Render(truncByWidth(ln, w)))
+		}
+		return out
 	default:
-		// Char tab: show your stats (this should always "look different" so
+		// Char tab: prefer cached {score} output (it contains more detail than GMCP),
+		// otherwise fall back to our structured snapshot.
+		if len(m.scoreLines) == 0 && m.cfg.Store != nil {
+			if v, ok, _ := m.cfg.Store.GetState("tagblock", "score"); ok && strings.TrimSpace(v) != "" {
+				m.scoreLines = strings.Split(v, "\n")
+			}
+		}
+		if len(m.scoreLines) > 0 {
+			return clipLines(m.scoreLines, maxLines, w)
+		}
+
+		// Fallback snapshot: show your stats (this should always "look different" so
 		// you can confirm tab switching works even before EQ/Inv are populated).
 		vw := max(6, min(14, w-18))
 		lines := []string{
@@ -1111,10 +1567,6 @@ func (m *Model) renderSideTabBody(maxLines, w int) []string {
 			fmt.Sprintf("STR %s  INT %s  WIS %s", itoa0(m.str), itoa0(m.intel), itoa0(m.wis)),
 			fmt.Sprintf("DEX %s  CON %s  LCK %s", itoa0(m.dex), itoa0(m.con), itoa0(m.luck)),
 			fmt.Sprintf("HR/DR %s/%s", itoa0(m.hr), itoa0(m.dr)),
-			"",
-			fmt.Sprintf("Lvl %s  TNL %s  Align %s", itoa0(m.level), itoa0(m.tnl), itoa0(m.align)),
-			fmt.Sprintf("Gold %d  Bank %d  QP %d", m.gold, m.bank, m.qp),
-			fmt.Sprintf("Pos %s  State %s", scrubEmpty(m.pos), scrubEmpty(m.state)),
 		}
 		return clipLines(lines, maxLines, w)
 	}
@@ -1157,12 +1609,14 @@ func meter(st styles, cur, maxv, width int) string {
 
 func meterKind(st styles, kind string, cur, maxv, width int) string {
 	switch kind {
+	case "hp":
+		return meterWith(st.barHP, st.barBack, cur, maxv, width)
 	case "mn":
 		return meterWith(st.barMana, st.barBack, cur, maxv, width)
 	case "mv":
 		return meterWith(st.barMoves, st.barBack, cur, maxv, width)
 	default:
-		return meter(st, cur, maxv, width)
+		return meterWith(st.barHP, st.barBack, cur, maxv, width)
 	}
 }
 
@@ -1250,103 +1704,66 @@ func (m *Model) renderFooter() string {
 		w = 80
 	}
 
-	// Bottom status area: 3 lines stacked vitals (left) + stats (right).
-	leftW := max(28, w/2)
-	rightW := w - leftW
-	if rightW < 28 {
-		rightW = 28
-		leftW = max(20, w-rightW)
+	// Narrow-terminal footer: 3 lines vitals only (no input; input is in ROOM header).
+	leftW := w
+	vw := max(8, min(18, leftW-16))
+	hpVal := fmt.Sprintf("%d/%d", m.hpCur, m.hpMax)
+	mnVal := fmt.Sprintf("%d/%d", m.mnCur, m.mnMax)
+	mvVal := fmt.Sprintf("%d/%d", m.mvCur, m.mvMax)
+	valW := max(lipgloss.Width(hpVal), max(lipgloss.Width(mnVal), lipgloss.Width(mvVal)))
+
+	vitalLine := func(label, val, meterStr string) string {
+		// Ensure the meter column lines up across HP/MN/MV.
+		pv := padToWidthVisible(m.styles.val.Render(val), valW)
+		return fmt.Sprintf("%s %s %s", m.styles.secTitle.Render(label), pv, meterStr)
 	}
 
-	// Vitals stacked on bottom-left.
-	vw := max(8, min(16, leftW-14))
 	vitals := []string{
-		fmt.Sprintf("%s %s %s",
-			m.styles.secTitle.Render("HP"),
-			m.styles.val.Render(fmt.Sprintf("%d/%d", m.hpCur, m.hpMax)),
-			meterKind(m.styles, "hp", m.hpCur, m.hpMax, vw),
-		),
-		fmt.Sprintf("%s %s %s",
-			m.styles.secTitle.Render("MN"),
-			m.styles.val.Render(fmt.Sprintf("%d/%d", m.mnCur, m.mnMax)),
-			meterKind(m.styles, "mn", m.mnCur, m.mnMax, vw),
-		),
-		fmt.Sprintf("%s %s %s",
-			m.styles.secTitle.Render("MV"),
-			m.styles.val.Render(fmt.Sprintf("%d/%d", m.mvCur, m.mvMax)),
-			meterKind(m.styles, "mv", m.mvCur, m.mvMax, vw),
-		),
-	}
-
-	// Stats stacked on bottom-right.
-	stats := []string{
-		fmt.Sprintf("%s %s  %s %s  %s %s",
-			m.styles.key.Render("Lvl"),
-			m.styles.val.Render(itoa0(m.level)),
-			m.styles.key.Render("TNL"),
-			m.styles.val.Render(itoa0(m.tnl)),
-			m.styles.key.Render("Aln"),
-			m.styles.val.Render(itoa0(m.align)),
-		),
-		fmt.Sprintf("%s %s  %s %s  %s %s",
-			m.styles.key.Render("Gold"),
-			m.styles.val.Render(itoa0(m.gold)),
-			m.styles.key.Render("Bank"),
-			m.styles.val.Render(itoa0(m.bank)),
-			m.styles.key.Render("QP"),
-			m.styles.val.Render(itoa0(m.qp)),
-		),
-		fmt.Sprintf("%s %s  %s %s  %s %s/%s",
-			m.styles.key.Render("Pos"),
-			m.styles.val.Render(scrubEmpty(m.pos)),
-			m.styles.key.Render("St"),
-			m.styles.val.Render(scrubEmpty(m.state)),
-			m.styles.key.Render("HR/DR"),
-			m.styles.val.Render(itoa0(m.hr)),
-			m.styles.val.Render(itoa0(m.dr)),
-		),
+		vitalLine("HP", hpVal, meterKind(m.styles, "hp", m.hpCur, m.hpMax, vw)),
+		vitalLine("MN", mnVal, meterKind(m.styles, "mn", m.mnCur, m.mnMax, vw)),
+		vitalLine("MV", mvVal, meterKind(m.styles, "mv", m.mvCur, m.mvMax, vw)),
 	}
 
 	lines := make([]string, 0, 4)
 	for i := 0; i < 3; i++ {
 		l := padToWidthVisible(truncByWidth(vitals[i], leftW), leftW)
-		r := padToWidthVisible(truncByWidth(stats[i], rightW), rightW)
-		lines = append(lines, l+r)
+		lines = append(lines, l)
 	}
-
-	// Single-line input on the bottom (room box sits above).
-	// Width: target command length + 5 spaces, plus prompt and padding.
-	const inputTarget = 33
-	inputInner := m.styles.prompt.Render("> ") + m.in.View()
-	inputInner = padToWidthVisible(inputInner, 2+inputTarget) // prompt+input region
-	box := m.styles.inputBox.Render(inputInner)
-	boxW := lipgloss.Width(box)
-
-	leftPad := 0
-	if m.mainOuterW > boxW {
-		leftPad = (m.mainOuterW - boxW) / 2
-	}
-	leftPart := strings.Repeat(" ", max(0, leftPad)) + box
-
-	hint := ""
-	if m.errText != "" {
-		hint = m.styles.errLine.Render(trunc(m.errText, 48))
-	} else {
-		hint = m.styles.hintLine.Render(trunc("tab chats  f9/f10 panels  ctrl+r reconnect  ctrl+c quit", 80))
-	}
-	hintW := lipgloss.Width(hint)
-	usedLeft := lipgloss.Width(leftPart)
-	if usedLeft+hintW > w {
-		hint = truncByWidth(hint, max(0, w-usedLeft))
-		hintW = lipgloss.Width(hint)
-	}
-	spaces := w - usedLeft - hintW
-	if spaces < 0 {
-		spaces = 0
-	}
-	lines = append(lines, leftPart+strings.Repeat(" ", spaces)+hint)
 
 	return strings.Join(lines, "\n")
+}
+
+func (m *Model) renderRightFooter() string {
+	// Right-side bottom bar (wide terminal mode). Must be exactly rightFooterH lines.
+	if m.rightFooterH <= 0 {
+		return ""
+	}
+	outerW := m.rightW + 2
+	if outerW <= 0 {
+		outerW = 44
+	}
+
+	// Single line: compact stats (mini box), right-aligned.
+	statsInner := strings.Join([]string{
+		m.styles.key.Render("Lvl") + " " + m.styles.val.Render(itoa0(m.level)),
+		m.styles.key.Render("TNL") + " " + m.styles.val.Render(itoa0(m.tnl)),
+		m.styles.key.Render("Aln") + " " + m.styles.val.Render(itoa0(m.align)),
+		m.styles.key.Render("Gold") + " " + m.styles.val.Render(itoa0(m.gold)),
+		m.styles.key.Render("Bank") + " " + m.styles.val.Render(itoa0(m.bank)),
+		m.styles.key.Render("QP") + " " + m.styles.val.Render(itoa0(m.qp)),
+	}, "  ")
+	// miniBox has 2 border cols + 2 padding cols = 4 cols overhead.
+	statsBox := m.styles.miniBox.Render(truncByWidth(statsInner, max(0, outerW-4)))
+	statsBoxW := lipgloss.Width(statsBox)
+	pad := outerW - statsBoxW
+	if pad < 0 {
+		pad = 0
+	}
+	statsLine := strings.Repeat(" ", pad) + statsBox
+	statsLine = padToWidthVisible(truncByWidth(statsLine, outerW), outerW)
+
+	// Ensure exactly 1 line.
+	return statsLine
 }
 
 func (m *Model) renderVitalsCompact(maxW int) string {
@@ -1522,28 +1939,25 @@ func classifyChatTab(line string) string {
 		return ""
 	}
 	// Aardwolf channel lines vary with settings; keep this intentionally loose.
-	if strings.Contains(s, " tells you") || strings.Contains(s, " you tell ") || strings.Contains(s, " tells ") {
-		return "Tell"
-	}
-	if strings.Contains(s, "gossip:") || strings.HasPrefix(s, "[gossip") || strings.Contains(s, " (gossip)") {
-		return "Gossip"
-	}
-	if strings.Contains(s, "auction:") || strings.HasPrefix(s, "[auction") {
-		return "Auction"
+	if strings.Contains(s, " tells you") || strings.Contains(s, " you tell ") || strings.Contains(s, "whispers") || strings.Contains(s, " whisper") {
+		return "Tells/Whispers/"
 	}
 	if strings.Contains(s, "clan:") || strings.HasPrefix(s, "[clan") {
 		return "Clan"
 	}
-	if strings.HasPrefix(s, "you say") || strings.Contains(s, " says,") || strings.Contains(s, " say,") {
-		return "Say"
-	}
-	// Informational streams.
-	if strings.HasPrefix(s, "info:") || strings.Contains(s, "[info]") {
-		return "Info"
+	if strings.Contains(s, "newbie") || strings.HasPrefix(s, "[newbie") || strings.HasPrefix(s, "newbie:") {
+		return "Newbie"
 	}
 	// Combat spam (best-effort).
 	if strings.Contains(s, " hits ") || strings.Contains(s, " attacks ") || strings.Contains(s, " you dodge") {
 		return "Battle"
+	}
+	// Anything else that looks like a channel goes into Other.
+	if strings.Contains(s, "gossip:") || strings.HasPrefix(s, "[gossip") ||
+		strings.Contains(s, "auction:") || strings.HasPrefix(s, "[auction") ||
+		strings.HasPrefix(s, "info:") || strings.Contains(s, "[info]") ||
+		strings.HasPrefix(s, "you say") || strings.Contains(s, " says,") {
+		return "Other"
 	}
 	return ""
 }
@@ -1557,7 +1971,7 @@ func clipLines(src []string, maxLines, w int) []string {
 	}
 	out := make([]string, 0, len(src))
 	for _, ln := range src {
-		out = append(out, truncByWidth(ln, w))
+		out = append(out, truncANSIByWidth(ln, w))
 	}
 	return out
 }
@@ -1694,10 +2108,18 @@ func wrapLinesCount(s string, w int) int {
 }
 
 func (m *Model) appendLocal(s string) {
-	m.appendLine(m.styles.hMuted.Render(s))
+	m.appendLineWithSource(m.styles.hMuted.Render(s), false)
+}
+
+func (m *Model) appendMudLine(line string) {
+	m.appendLineWithSource(line, true)
 }
 
 func (m *Model) appendLine(line string) {
+	m.appendLineWithSource(line, true)
+}
+
+func (m *Model) appendLineWithSource(line string, fromMud bool) {
 	// Naive password prompt detection to suppress the *next* input line.
 	// (Telnet ECHO handling varies per server; this is a pragmatic guard.)
 	low := strings.ToLower(stripANSI(line))
@@ -1719,21 +2141,26 @@ func (m *Model) appendLine(line string) {
 	m.lastLineAt = time.Now()
 
 	raw := stripANSI(line)
-	m.ingestMapCandidate(line)
+	tab := classifyChatTab(raw)
 
-	// Append to the "All" scrollback.
-	m.lines = append(m.lines, line)
-	if len(m.lines) > 20000 {
-		// Keep memory bounded; oldest scrollback is dropped.
-		m.lines = m.lines[len(m.lines)-20000:]
-		m.rebuildContent()
-	} else {
-		m.content += line + "\n"
+	// Append to "All" only if not represented by another tab/window.
+	if m.includeInAll(raw, tab) {
+		m.lines = append(m.lines, line)
+		if len(m.lines) > 20000 {
+			// Keep memory bounded; oldest scrollback is dropped.
+			m.lines = m.lines[len(m.lines)-20000:]
+			m.rebuildContent()
+		} else {
+			m.content += line + "\n"
+		}
 	}
 
 	// Best-effort chat channel classification into tabbed buffers.
-	if tab := classifyChatTab(raw); tab != "" && tab != "All" {
+	if tab != "" && tab != "All" {
 		m.appendToChannel(tab, line)
+	}
+	if fromMud {
+		m.appendToChannel("Raw", line)
 	}
 
 	m.refreshViewport()
@@ -1743,63 +2170,39 @@ func (m *Model) appendLine(line string) {
 	m.logCon(raw)
 }
 
-func (m *Model) ingestMapCandidate(line string) {
-	// Never consider pre-login splash/banner output as map.
-	if !m.inGame {
-		if len(m.mapBuf) != 0 {
-			m.mapBuf = m.mapBuf[:0]
-		}
-		return
+func (m *Model) includeInAll(raw, tab string) bool {
+	if tab != "" && tab != "All" {
+		// Chat/channel lines are shown in their dedicated chat tabs.
+		return false
+	}
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return true
+	}
+	ls := strings.ToLower(s)
+
+	// Map block/frame lines are rendered in the map window.
+	if ls == "<mapstart>" || ls == "<mapend>" || reMapRow.MatchString(s) || reMapTopAxis.MatchString(s) {
+		return false
+	}
+	// Room metadata lines are rendered in the room window.
+	if strings.HasPrefix(ls, "exits:") || strings.HasPrefix(ls, "chars:") || strings.HasPrefix(ls, "objs:") {
+		return false
+	}
+	// Tick/vitals telemetry is represented by footer/panels.
+	if strings.Contains(ls, "--> tick <--") || reTickVitals.MatchString(ls) {
+		return false
+	}
+	// Startup/system ceremony lines that add noise to All.
+	if strings.Contains(ls, "daily blessing") {
+		return false
+	}
+	// Avoid duplicating the room title line in All when room header already shows it.
+	if rn := strings.TrimSpace(stripANSI(m.roomName)); rn != "" && strings.EqualFold(rn, s) {
+		return false
 	}
 
-	// Use ANSI-stripped content for heuristics, but store raw lines so map colors persist.
-	raw := strings.TrimRight(line, "\r")
-	s := strings.TrimRight(stripANSI(raw), " \t")
-	if isMapLikeLine(s) {
-		m.mapBuf = append(m.mapBuf, raw)
-		if len(m.mapBuf) > 60 {
-			m.mapBuf = m.mapBuf[len(m.mapBuf)-60:]
-		}
-		return
-	}
-	if len(m.mapBuf) >= 4 {
-		m.lastMap = append([]string(nil), m.mapBuf...)
-		if m.cfg.Store != nil {
-			m.cfg.Store.SetState("map", "last", strings.Join(m.lastMap, "\n"))
-		}
-	}
-	m.mapBuf = m.mapBuf[:0]
-}
-
-func isMapLikeLine(s string) bool {
-	s = strings.TrimRight(s, " \t")
-	if len(s) < 8 {
-		return false
-	}
-	// Basic safety: skip obvious prompts.
-	if strings.Contains(s, "What be thy name") {
-		return false
-	}
-	allowed := 0
-	total := 0
-	for _, r := range s {
-		if r == ' ' || r == '\t' {
-			continue
-		}
-		total++
-		switch r {
-		case '#', '@', '*', '+', '-', '|', '/', '\\', '[', ']', '(', ')', '<', '>', '^', 'v', 'x', 'X', '.', ':':
-			allowed++
-		default:
-			if r >= '0' && r <= '9' {
-				allowed++
-			}
-		}
-	}
-	if total == 0 {
-		return false
-	}
-	return float64(allowed)/float64(total) >= 0.65
+	return true
 }
 
 func (m *Model) rebuildContent() {
@@ -1842,8 +2245,6 @@ func (m *Model) connectCmd(msg ConnectMsg) tea.Cmd {
 		m.gmcpEnabled = false
 		m.gmcpHelloSent = false
 		m.inGame = false
-		m.lastMap = nil
-		m.mapBuf = nil
 
 		d := net.Dialer{Timeout: msg.Timeout}
 		conn, err := d.Dial("tcp", msg.Addr)
@@ -2106,6 +2507,10 @@ func (m *Model) onGMCP(msg GMCPMsg) {
 		if m.cfg.Store != nil {
 			m.cfg.Store.LogQuest("gmcp", "comm.quest", msg.Raw)
 			m.cfg.Store.SetState("quest", "comm.quest", msg.Raw)
+		}
+	case "comm.tick":
+		if m.cfg.Store != nil {
+			m.cfg.Store.SetState("tick", "comm.tick", msg.Raw)
 		}
 	case "room.info":
 		m.applyRoomInfo(msg.JSON)
@@ -2427,23 +2832,24 @@ func (m *Model) onTagBlock(msg TagBlockMsg) {
 	// EQ/Inv tabs (avoid capturing tick/stats noise).
 	switch msg.Tag {
 	case "equip":
-		m.eqLines = stripANSILines(msg.Lines)
+		ls := append([]string(nil), msg.Lines...)
+		for i := range ls {
+			ls[i] = normalizeEquipSlotLine(ls[i])
+		}
+		m.eqLines = ls
 		m.setSideTabByName("EQ")
 	case "inventory":
-		m.invLines = stripANSILines(msg.Lines)
+		m.invLines = append([]string(nil), msg.Lines...)
 		m.setSideTabByName("Inv")
+	case "score":
+		// The SCORE command output is tag-wrapped on Aardwolf and contains a lot
+		// of high-value character info (race/class/wimpy/hitroll/damroll/etc).
+		m.scoreLines = append([]string(nil), msg.Lines...)
+	case "map", "automap":
+		m.mapLines = normalizeMapBlockLines(msg.Lines)
 	}
 	// Prefer tagged map blocks if available.
-	if msg.Tag == "map" || msg.Tag == "automap" {
-		if !m.inGame {
-			m.inGame = true
-			m.appendLocal("[state] in-game")
-		}
-		m.lastMap = append([]string(nil), msg.Lines...)
-		if m.cfg.Store != nil {
-			m.cfg.Store.SetState("map", "last", payload)
-		}
-	}
+	// (map handling intentionally removed)
 }
 
 func (m *Model) logCon(line string) {

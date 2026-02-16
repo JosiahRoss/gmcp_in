@@ -54,3 +54,6 @@ type TagBlockMsg struct {
 type ErrMsg struct {
 	Err error
 }
+
+// UITickMsg is a 1Hz UI timer used for countdown indicators.
+type UITickMsg struct{}
